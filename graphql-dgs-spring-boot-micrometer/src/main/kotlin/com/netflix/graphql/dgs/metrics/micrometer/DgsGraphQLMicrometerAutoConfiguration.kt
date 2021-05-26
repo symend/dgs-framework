@@ -2,23 +2,27 @@ package com.netflix.graphql.dgs.metrics.micrometer
 
 import com.netflix.graphql.dgs.metrics.micrometer.DgsGraphQLMicrometerAutoConfiguration.Companion.AUTO_CONF_PREFIX
 import com.netflix.graphql.dgs.metrics.micrometer.dataloader.DgsDataLoaderInstrumentationProvider
-import com.netflix.graphql.dgs.metrics.micrometer.tagging.DgsContextualTagCustomizer
-import com.netflix.graphql.dgs.metrics.micrometer.tagging.DgsExecutionTagCustomizer
-import com.netflix.graphql.dgs.metrics.micrometer.tagging.DgsFieldFetchTagCustomizer
-import com.netflix.graphql.dgs.metrics.micrometer.tagging.DgsGraphQLMetricsTagsProvider
-import com.netflix.graphql.dgs.metrics.micrometer.tagging.SimpleGqlOutcomeTagCustomizer
+import com.netflix.graphql.dgs.metrics.micrometer.tagging.*
+import com.netflix.graphql.dgs.metrics.micrometer.utils.CacheableQuerySignatureRepository
+import com.netflix.graphql.dgs.metrics.micrometer.utils.CacheableQuerySignatureRepository.Companion.QUERY_SIG_CACHE
+import com.netflix.graphql.dgs.metrics.micrometer.utils.QuerySignatureRepository
+import com.netflix.graphql.dgs.metrics.micrometer.utils.SimpleQuerySignatureRepository
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration
 import org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration
 import org.springframework.boot.autoconfigure.AutoConfigureAfter
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.cache.CacheManager
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import java.util.*
 
 /**
  * [Auto-configuration][org.springframework.boot.autoconfigure.EnableAutoConfiguration] for instrumentation of Spring GraphQL
@@ -28,20 +32,13 @@ import org.springframework.context.annotation.Configuration
 @ConditionalOnClass(MetricsAutoConfiguration::class, MeterRegistry::class)
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = AUTO_CONF_PREFIX, name = ["enabled"], havingValue = "true", matchIfMissing = true)
-@EnableConfigurationProperties(DgsGraphQLMetricsProperties::class)
 open class DgsGraphQLMicrometerAutoConfiguration {
 
     companion object {
         const val AUTO_CONF_PREFIX = "management.metrics.dgs-graphql"
-    }
-
-    @Bean
-    @ConditionalOnProperty(
-        prefix = "$AUTO_CONF_PREFIX.tag-customizers.outcome",
-        name = ["enabled"], havingValue = "true", matchIfMissing = true
-    )
-    open fun simpleGqlOutcomeTagCustomizer(): SimpleGqlOutcomeTagCustomizer {
-        return SimpleGqlOutcomeTagCustomizer()
+        const val AUTO_CONF_CACHING_PREFIX = AUTO_CONF_PREFIX + ".caching"
+        const val AUTO_CONF_QUERY_SIG_PREFIX = AUTO_CONF_PREFIX + ".query-signature"
+        const val AUTO_CONF_TAG_CUSTOMIZERS = AUTO_CONF_PREFIX + ".tag-customizers"
     }
 
     @Bean
@@ -52,12 +49,16 @@ open class DgsGraphQLMicrometerAutoConfiguration {
     open fun metricsInstrumentation(
         meterRegistrySupplier: DgsMeterRegistrySupplier,
         tagsProvider: DgsGraphQLMetricsTagsProvider,
-        properties: DgsGraphQLMetricsProperties
+        properties: DgsGraphQLMetricsProperties,
+        limitedTagMetricResolver: LimitedTagMetricResolver,
+        optQuerySignatureRepository: Optional<QuerySignatureRepository>
     ): DgsGraphQLMetricsInstrumentation {
         return DgsGraphQLMetricsInstrumentation(
             meterRegistrySupplier,
             tagsProvider,
-            properties.autotime
+            properties,
+            limitedTagMetricResolver,
+            optQuerySignatureRepository
         )
     }
 
@@ -87,18 +88,94 @@ open class DgsGraphQLMicrometerAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    open fun meterRegistrySupplier(meterRegistryProvider: ObjectProvider<MeterRegistry>): DgsMeterRegistrySupplier {
-        return DefaultMeterRegistrySupplier(meterRegistryProvider)
+    open fun spectatorLimitedTagMetricResolve(properties: DgsGraphQLMetricsProperties): LimitedTagMetricResolver {
+        return SpectatorLimitedTagMetricResolver(properties.tags)
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(DgsGraphQLMetricsProperties::class)
+    open class MetricsPropertiesConfiguration
+
+    @Configuration
+    @ConditionalOnProperty(
+        prefix = AUTO_CONF_QUERY_SIG_PREFIX,
+        name = ["enabled"],
+        havingValue = "true",
+        matchIfMissing = true
+    )
+    open class QuerySignatureRepositoryConfiguration {
+
+        @Bean
+        @ConditionalOnProperty(
+            prefix = AUTO_CONF_CACHING_PREFIX,
+            name = ["enabled"],
+            havingValue = "true",
+            matchIfMissing = true
+        )
+        @ConditionalOnMissingBean
+        open fun querySignatureRepositoryCacheManager(): CacheManager {
+            return ConcurrentMapCacheManager(QUERY_SIG_CACHE)
+        }
+
+        @Bean
+        @ConditionalOnProperty(
+            prefix = AUTO_CONF_CACHING_PREFIX,
+            name = ["enabled"],
+            havingValue = "true",
+            matchIfMissing = true
+        )
+        @ConditionalOnMissingBean(value = [QuerySignatureRepository::class])
+        @ConditionalOnBean(value = [CacheManager::class])
+        open fun cacheableQuerySignatureRepository(
+            properties: DgsGraphQLMetricsProperties,
+            meterRegistrySupplier: DgsMeterRegistrySupplier,
+            cacheManager: CacheManager
+        ): QuerySignatureRepository {
+            return CacheableQuerySignatureRepository(properties, meterRegistrySupplier, cacheManager)
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(value = [QuerySignatureRepository::class])
+        open fun simpleQuerySignatureRepository(
+            properties: DgsGraphQLMetricsProperties,
+            meterRegistrySupplier: DgsMeterRegistrySupplier
+        ): QuerySignatureRepository {
+            return SimpleQuerySignatureRepository(properties, meterRegistrySupplier)
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    open class MeterRegistryConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        open fun meterRegistrySupplier(meterRegistryProvider: ObjectProvider<MeterRegistry>): DgsMeterRegistrySupplier {
+            return DefaultMeterRegistrySupplier(meterRegistryProvider)
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    open class OptionalTagCustomizersConfiguration {
+        @Bean
+        @ConditionalOnProperty(
+            prefix = "$AUTO_CONF_TAG_CUSTOMIZERS.outcome",
+            name = ["enabled"],
+            havingValue = "true",
+            matchIfMissing = true
+        )
+        open fun simpleGqlOutcomeTagCustomizer(): SimpleGqlOutcomeTagCustomizer {
+            return SimpleGqlOutcomeTagCustomizer()
+        }
     }
 
     internal class DefaultMeterRegistrySupplier(
-        val meterRegistryProvider: ObjectProvider<MeterRegistry>
+        private val meterRegistryProvider: ObjectProvider<MeterRegistry>
     ) : DgsMeterRegistrySupplier {
 
         companion object {
             /** Fallback Micrometer [MeterRegistry] used in case the [ObjectProvider] doesn't define one. */
             private val DEFAULT_METER_REGISTRY = SimpleMeterRegistry()
         }
+
         override fun get(): MeterRegistry {
             return meterRegistryProvider.ifAvailable ?: DEFAULT_METER_REGISTRY
         }
